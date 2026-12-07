@@ -1,0 +1,34 @@
+{
+  "name": "breeze-voice",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "文字转语音与音色克隆：Breeze-TTS-2.cpp 的薄网关、工作台与 OpenAI 兼容接口",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "workspaces": [
+    "packages/shared",
+    "apps/gateway",
+    "apps/web",
+    "fake-engine"
+  ],
+  "scripts": {
+    "build": "npm run build -w @breeze/shared && npm run build -w @breeze/gateway && npm run build -w @breeze/web",
+    "typecheck": "npm run build -w @breeze/shared && npm run typecheck --workspaces --if-present",
+    "lint": "eslint .",
+    "test": "npm run test --workspaces --if-present",
+    "test:e2e": "npm run test:e2e -w @breeze/web",
+    "dev:gateway": "npm run dev -w @breeze/gateway",
+    "dev:web": "npm run dev -w @breeze/web",
+    "dev:fake": "npm run start -w @breeze/fake-engine"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.1",
+    "eslint": "9.39.1",
+    "globals": "16.5.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.48.0"
+  },
+  "license": "Apache-2.0"
+}

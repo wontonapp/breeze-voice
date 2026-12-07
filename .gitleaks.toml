@@ -1,0 +1,23 @@
+# 测试和示例里的假钥匙不算泄漏；真钥匙从来不进仓库。
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "本地测试和示例钥匙"
+paths = [
+  '''^apps/gateway/test/''',
+  '''^apps/web/e2e/''',
+  '''^\.env\.example$''',
+  '''upstream/''',
+]
+regexes = [
+  '''test-key-1234567890''',
+  '''test-internal-123456''',
+  '''e2e-key-1234567890''',
+  '''e2e-internal-123456''',
+  '''smoke-key-123456789''',
+  '''smoke-int-123456789''',
+  '''compose-key-1234567890''',
+  '''compose-int-1234567890''',
+  '''other-key-0987654321''',
+]

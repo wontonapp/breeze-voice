@@ -1,0 +1,471 @@
+diff --git a/apps/server/main.cpp b/apps/server/main.cpp
+index 92fce7a..c0e6ceb 100644
+--- a/apps/server/main.cpp
++++ b/apps/server/main.cpp
+@@ -13,6 +13,7 @@ int main(int argc, char ** argv) {
+         printf("                     [--voices-dir PATH] [--ws-port P] [--split-chars N]\n");
+         printf("                     [--cors [ORIGINS]] [--no-warmup] [--parallel N]\n");
+         printf("                     [--talk] [--llm URL] [--tyger URL]\n");
++        printf("                     [--outputs-dir PATH] [--keep-outputs N] [--max-output-bytes N]\n");
+         printf("                     [--idle-unload SECONDS] [--lazy] [--before-load CMD]\n");
+         printf("\n");
+         printf("  --chunk-first  fewest frames in the first streamed chunk, lower starts sooner (default 1).\n");
+@@ -23,6 +24,9 @@ int main(int argc, char ** argv) {
+         printf("                 whole thing through in one pass. a request can still override it\n");
+         printf("  --verbose      add a per stage timing breakdown to each request\n");
+         printf("  --voices-dir   folder of saved .breeze voices to load at startup (default voices)\n");
++        printf("  --outputs-dir  folder to keep generated wavs in, each with a .json sidecar (default outputs)\n");
++        printf("  --keep-outputs most wavs kept, oldest deleted first (default 200)\n");
++        printf("  --max-output-bytes cap on kept wav bytes, oldest deleted first (default 2 GiB, 0 unlimited)\n");
+         printf("  --ws-port      websocket port for streaming sessions, default is the http port + 1,\n");
+         printf("                 -1 turns it off\n");
+         printf("  --cors         let browser pages on other origins call the api. on its own it allows\n");
+@@ -56,6 +60,9 @@ int main(int argc, char ** argv) {
+         else if (a == "--webui") opts.webui = true;
+         else if (a == "--verbose" || a == "-v") opts.verbose = true;
+         else if (a == "--voices-dir" && i + 1 < argc) opts.voices_dir = argv[++i];
++        else if (a == "--outputs-dir" && i + 1 < argc) opts.outputs_dir = argv[++i];
++        else if (a == "--keep-outputs" && i + 1 < argc) opts.keep_outputs = atoi(argv[++i]);
++        else if (a == "--max-output-bytes" && i + 1 < argc) opts.max_output_bytes = atoll(argv[++i]);
+         else if (a == "--ws-port" && i + 1 < argc) opts.ws_port = atoi(argv[++i]);
+         else if (a == "--cpu") opts.use_gpu = false;
+         else if (a == "--te-cpu") opts.te_cpu = true;
+diff --git a/apps/server/server.cpp b/apps/server/server.cpp
+index 6374513..25e3457 100644
+--- a/apps/server/server.cpp
++++ b/apps/server/server.cpp
+@@ -20,10 +20,15 @@
+ #include <sys/wait.h>
+ #endif
+ 
++#include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+@@ -63,6 +68,208 @@ static std::string json_quote(const std::string & s) {
+     return o + "\"";
+ }
+ 
++// ---- kept outputs ----
++// Every generation is written to the outputs folder as wav with a json sidecar,
++// so the gateway can offer a history without the client asking for one. Names
++// come from the clock plus a counter, so two clips in one second never collide.
++static std::string now_stamp() {
++    const auto now = std::chrono::system_clock::now();
++    const std::time_t t = std::chrono::system_clock::to_time_t(now);
++    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
++    std::tm tm{};
++    localtime_r(&t, &tm);
++    char buf[40];
++    strftime(buf, sizeof buf, "%Y%m%d-%H%M%S", &tm);
++    char out[56];
++    snprintf(out, sizeof out, "%s-%03d", buf, (int) ms);
++    return out;
++}
++
++static int64_t now_epoch() {
++    return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
++        std::chrono::system_clock::now().time_since_epoch()).count();
++}
++
++// last_write_time uses an implementation defined clock whose epoch is not the
++// unix epoch, so casting its duration directly underflows
++static int64_t file_mtime_epoch(const std::filesystem::path & p) {
++    std::error_code ec;
++    const auto ft = std::filesystem::last_write_time(p, ec);
++    if (ec) return 0;
++    const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
++        ft - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
++    return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count();
++}
++
++static uintmax_t file_bytes(const std::filesystem::path & p) {
++    std::error_code ec;
++    const uintmax_t sz = std::filesystem::file_size(p, ec);
++    return ec ? 0 : sz;
++}
++
++static std::string json_escape(const std::string & s) {
++    std::string o;
++    o.reserve(s.size());
++    for (const char c : s) {
++        switch (c) {
++            case '"': o += "\\\""; break;
++            case '\\': o += "\\\\"; break;
++            case '\n': o += "\\n"; break;
++            case '\r': o += "\\r"; break;
++            case '\t': o += "\\t"; break;
++            default:
++                if ((unsigned char) c < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof buf, "\\u%04x", c);
++                    o += buf;
++                } else o += c;
++        }
++    }
++    return o;
++}
++
++// a short excerpt that never cuts a utf-8 sequence
++static std::string excerpt(const std::string & s, size_t n = 200) {
++    if (s.size() <= n) return s;
++    size_t cut = n;
++    while (cut > 0 && (((unsigned char) s[cut] & 0xC0) == 0x80)) cut--;
++    return s.substr(0, cut);
++}
++
++static void write_wav_file(const std::string & path, const std::vector<float> & pcm, int sample_rate) {
++    std::vector<uint8_t> wav;
++    wav.reserve(pcm.size() * 2 + 44);
++    const auto put = [&wav](const void * p, size_t n) {
++        const auto * b = (const uint8_t *) p;
++        wav.insert(wav.end(), b, b + n);
++    };
++    const auto u32 = [&](uint32_t v) { put(&v, 4); };
++    const auto u16 = [&](uint16_t v) { put(&v, 2); };
++    put("RIFF", 4); u32((uint32_t) (36 + pcm.size() * 2)); put("WAVE", 4);
++    put("fmt ", 4); u32(16); u16(1); u16(1);
++    u32((uint32_t) sample_rate); u32((uint32_t) (sample_rate * 2)); u16(2); u16(16);
++    put("data", 4); u32((uint32_t) (pcm.size() * 2));
++    for (const float f : pcm) {
++        const float clamped = std::max(-1.0f, std::min(1.0f, f));
++        const uint16_t v = (uint16_t) (int16_t) (clamped * 32767.0f);
++        put(&v, 2);
++    }
++    std::ofstream f(path, std::ios::binary);
++    f.write((const char *) wav.data(), (std::streamsize) wav.size());
++}
++
++static void write_sidecar(const std::string & dir, const std::string & wav_name, const std::string & mode,
++                          const std::string & text, int seed, double cfg_scale) {
++    std::ofstream f(dir + "/" + wav_name + ".json", std::ios::binary | std::ios::trunc);
++    if (!f) return;
++    f << "{\"name\":\"" << json_escape(wav_name) << "\",\"mode\":\"" << json_escape(mode)
++      << "\",\"text\":\"" << json_escape(text) << "\",\"seed\":" << seed
++      << ",\"cfg_scale\":" << std::to_string(cfg_scale)
++      << ",\"created\":" << now_epoch() << "}";
++}
++
++// minimal top-level string-value extractor (handles \" \\ \n \r \t) for sidecars
++static bool extract_json_string(const std::string & json, const std::string & key, std::string & out) {
++    const std::string qk = "\"" + key + "\"";
++    const size_t k = json.find(qk);
++    if (k == std::string::npos) return false;
++    const size_t c = json.find(':', k + qk.size());
++    if (c == std::string::npos) return false;
++    const size_t q = json.find('"', c + 1);
++    if (q == std::string::npos) return false;
++    std::string o;
++    for (size_t i = q + 1; i < json.size(); i++) {
++        const char ch = json[i];
++        if (ch == '"') { out = o; return true; }
++        if (ch == '\\' && i + 1 < json.size()) {
++            switch (json[++i]) {
++                case '"': o += '"'; break;
++                case '\\': o += '\\'; break;
++                case 'n': o += '\n'; break;
++                case 'r': o += '\r'; break;
++                case 't': o += '\t'; break;
++                default: o += json[i]; break;
++            }
++        } else o += ch;
++    }
++    return false;
++}
++
++static void read_sidecar(const std::string & path, std::string & mode, std::string & text) {
++    mode.clear();
++    text.clear();
++    std::ifstream f(path, std::ios::binary);
++    if (!f) return;
++    const std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++    std::string m, t;
++    if (extract_json_string(json, "mode", m)) mode = m;
++    if (extract_json_string(json, "text", t)) text = t;
++    if (mode != "design" && mode != "direction" && mode != "clone" && mode != "converted") mode.clear();
++}
++
++struct KeptOutput {
++    std::filesystem::path path;
++    std::filesystem::file_time_type mtime;
++};
++
++// files disappear under concurrent deletes, so every probe takes an error_code
++static std::vector<KeptOutput> kept_outputs(const std::string & dir) {
++    std::vector<KeptOutput> files;
++    std::error_code ec;
++    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
++        if (e.path().extension() != ".wav") continue;
++        std::error_code kind_ec;
++        if (!e.is_regular_file(kind_ec) || kind_ec) continue;
++        std::error_code time_ec;
++        const auto mtime = std::filesystem::last_write_time(e.path(), time_ec);
++        if (time_ec) continue;
++        files.push_back({ e.path(), mtime });
++    }
++    return files;
++}
++
++static void prune_outputs(const std::string & dir, int keep, int64_t max_bytes) {
++    auto files = kept_outputs(dir);
++    if (files.empty()) return;
++    std::sort(files.begin(), files.end(), [](const auto & a, const auto & b) { return a.mtime < b.mtime; });
++    const size_t keep_n = keep > 0 ? (size_t) keep : files.size();
++    int64_t total = 0;
++    if (max_bytes > 0)
++        for (const auto & e : files) total += (int64_t) file_bytes(e.path);
++    for (size_t i = 0; i < files.size() &&
++         (files.size() - i > keep_n || (max_bytes > 0 && total > max_bytes)); i++) {
++        total -= (int64_t) file_bytes(files[i].path);
++        std::error_code ec2;
++        std::filesystem::remove(files[i].path, ec2);
++        std::filesystem::remove(files[i].path.string() + ".json", ec2); // and its sidecar
++    }
++}
++
++// returns a fresh name; the sidecar file marks a name as taken too
++static std::string new_output_name(const std::string & dir, const std::string & mode) {
++    static std::atomic<uint32_t> seq{0};
++    for (;;) {
++        char suffix[16];
++        snprintf(suffix, sizeof suffix, "-%04x", (unsigned) (seq.fetch_add(1) & 0xffff));
++        const std::string name = now_stamp() + suffix + "-" + mode + ".wav";
++        std::error_code ec;
++        if (!std::filesystem::exists(dir + "/" + name, ec)) return name;
++    }
++}
++
++// saves a finished or aborted clip and its metadata, then trims the folder
++static void save_output(const std::string & dir, const std::string & name, const std::vector<float> & pcm,
++                        int sr, bool aborted, const std::string & mode, const std::string & text, int seed,
++                        double cfg_scale, int keep, int64_t max_bytes) {
++    if (pcm.empty()) return;
++    const std::string save_name = aborted ? name.substr(0, name.size() - 4) + "-partial.wav" : name;
++    write_wav_file(dir + "/" + save_name, pcm, sr);
++    write_sidecar(dir, save_name, mode, excerpt(text), seed, cfg_scale);
++    prune_outputs(dir, keep, max_bytes);
++    printf("     saved outputs/%s%s\n", save_name.c_str(), aborted ? " (partial)" : "");
++    fflush(stdout);
++}
++
+ // an origin thats not on the allowlist gets an empty string, so no header goes out
+ static std::string cors_origin(const std::string & allowed, const httplib::Request & req) {
+     if (allowed == "*") return "*";
+@@ -160,6 +367,9 @@ int run_server(const ServerOptions & opts) {
+ #ifdef _WIN32
+     SetConsoleOutputCP(CP_UTF8); // otherwise the bar glyphs and any chinese text come out as mojibake
+ #endif
++    std::error_code fs_ec;
++    std::filesystem::create_directories(opts.outputs_dir, fs_ec);
++    prune_outputs(opts.outputs_dir, opts.keep_outputs, opts.max_output_bytes);
+     BreezeModel model;
+     before_load(opts);
+     printf("loading %s ...\n", opts.model.c_str());
+@@ -326,31 +536,40 @@ int run_server(const ServerOptions & opts) {
+         std::string sent, ctype;
+         std::shared_ptr<AudioEncoder> enc = make_encoder(o.format, sr, sent, ctype);
+ 
++        const char * mode = o.g.ref_frames > 0 ? (o.g.instruction != GenRequest().instruction ? "direction" : "clone")
++                                               : "design";
++        const std::string out_name = new_output_name(opts.outputs_dir, mode);
++
+         res.set_header("X-Sample-Rate", std::to_string(enc->sample_rate(sr)));
++        res.set_header("X-Output-File", out_name);
+         res.set_header("Cache-Control", "no-store");
+         if (o.sse) ctype = "text/event-stream";
+ 
+-        const char * mode = o.g.ref_frames > 0 ? (o.g.instruction != GenRequest().instruction ? "direction" : "clone")
+-                                               : "design";
+         printf("gen  %s, %d chars, cfg %.1f, seed %d, openai %s%s%s\n", mode, (int) o.g.text.size(),
+                o.g.cfg_scale, o.g.seed, sent.c_str(), sent != o.format ? " for " : "",
+                sent != o.format ? o.format.c_str() : "");
+         fflush(stdout);
+ 
+         res.set_chunked_content_provider(
+-            ctype, [&model, &codec, &sched, g = o.g, sse = o.sse, enc, slot, sr, verbose = opts.verbose](
++            ctype, [&model, &codec, &sched, g = o.g, sse = o.sse, enc, slot, sr, verbose = opts.verbose,
++                    &opts, out_name, mode, seed = o.g.seed, cfg = o.g.cfg_scale](
+                        size_t, httplib::DataSink & sink) {
+                 std::string buf;
++                std::vector<float> accum; // normalised, so the saved wav ignores the response format
++                bool aborted = false;
+                 const auto flush = [&] {
+                     if (buf.empty()) return true;
+                     const std::string out = sse ? sse_audio_delta(buf) : buf;
+                     buf.clear();
+-                    return sink.write(out.data(), out.size());
++                    if (sink.write(out.data(), out.size())) return true;
++                    aborted = true;
++                    return false;
+                 };
+                 enc->begin(buf);
+                 if (flush()) {
+                     bool alive = true;
+                     run_generation(model, codec, sched, g, sr, verbose, [&](const float * s, int n) {
++                        accum.insert(accum.end(), s, s + n);
+                         enc->write(s, n, buf);
+                         return alive = flush();
+                     });
+@@ -362,6 +581,8 @@ int run_server(const ServerOptions & opts) {
+                         }
+                     }
+                 }
++                save_output(opts.outputs_dir, out_name, accum, sr, aborted, mode, g.text, seed, cfg,
++                            opts.keep_outputs, opts.max_output_bytes);
+                 sink.done();
+                 return true;
+             });
+@@ -437,23 +658,33 @@ int run_server(const ServerOptions & opts) {
+             return;
+         }
+ 
++        const bool sent_ins = req.has_file("instruction") || req.has_param("instruction");
++        const bool has_ref = !g.ref_audio.empty() || !g.ref_codes.empty();
++        const char * mode = has_ref ? (sent_ins ? "direction" : "clone") : "design";
++        const std::string out_name = new_output_name(opts.outputs_dir, mode);
++
+         res.set_header("X-Sample-Rate", std::to_string(sr));
+         res.set_header("X-Sample-Format", "s16le");
++        res.set_header("X-Output-File", out_name);
+         res.set_header("Cache-Control", "no-store");
+ 
+-        const bool sent_ins = req.has_file("instruction") || req.has_param("instruction");
+-        const bool has_ref = !g.ref_audio.empty() || !g.ref_codes.empty();
+-        const char * mode = has_ref ? (sent_ins ? "direction" : "clone") : "design";
+         printf("gen  %s, %d chars, cfg %.1f, seed %d\n", mode, (int) g.text.size(), g.cfg_scale, g.seed);
+         fflush(stdout);
+ 
+         res.set_chunked_content_provider(
+             "audio/pcm",
+-            [&model, &codec, &sched, g, slot, sr, verbose = opts.verbose](size_t, httplib::DataSink & sink) {
++            [&model, &codec, &sched, g, slot, sr, verbose = opts.verbose, &opts, out_name, mode,
++             seed = g.seed, cfg = g.cfg_scale](size_t, httplib::DataSink & sink) {
++                std::vector<float> accum;
++                bool aborted = true;
+                 run_generation(model, codec, sched, g, sr, verbose, [&](const float * s, int n) {
++                    accum.insert(accum.end(), s, s + n);
+                     const std::vector<uint8_t> pcm = to_pcm16(s, n);
+-                    return sink.write((const char *) pcm.data(), pcm.size());
++                    aborted = !sink.write((const char *) pcm.data(), pcm.size());
++                    return !aborted;
+                 });
++                save_output(opts.outputs_dir, out_name, accum, sr, aborted, mode, g.text, seed, cfg,
++                            opts.keep_outputs, opts.max_output_bytes);
+                 sink.done();
+                 return true;
+             });
+@@ -502,6 +733,8 @@ int run_server(const ServerOptions & opts) {
+         printf("conv %.2f s source, %s\n", (double) src.size() / sr,
+                vframes > 0 ? "cached reference" : "uploaded reference");
+         fflush(stdout);
++        const std::string out_name = new_output_name(opts.outputs_dir, "converted");
++        res.set_header("X-Output-File", out_name);
+         try {
+             ConvertOptions copt;
+             copt.src_text = field(req, "text", "");
+@@ -524,6 +757,8 @@ int run_server(const ServerOptions & opts) {
+             printf("     %.2f s in %.2f s, %.2fx rt\n", secs, wall, wall > 0 ? secs / wall : 0.0);
+             fflush(stdout);
+             std::vector<uint8_t> pcm = to_pcm16(audio.data(), (int) audio.size());
++            save_output(opts.outputs_dir, out_name, audio, sr, false, "converted", copt.src_text, copt.seed,
++                        copt.cfg_scale, opts.keep_outputs, opts.max_output_bytes);
+             res.set_header("X-Sample-Rate", std::to_string(sr));
+             res.set_header("X-Sample-Format", "s16le");
+             res.set_content((const char *) pcm.data(), pcm.size(), "audio/pcm");
+@@ -534,6 +769,57 @@ int run_server(const ServerOptions & opts) {
+         }
+     });
+ 
++    // ---- kept outputs: list, read, delete ----
++    svr.Get("/v1/outputs", [&](const httplib::Request &, httplib::Response & res) {
++        auto files = kept_outputs(opts.outputs_dir);
++        std::sort(files.begin(), files.end(), [](const auto & a, const auto & b) { return a.mtime > b.mtime; });
++        std::string json = "[";
++        bool first = true;
++        for (const auto & e : files) {
++            if (!first) json += ",";
++            first = false;
++            std::string smode, stext;
++            read_sidecar(e.path.string() + ".json", smode, stext);
++            json += "{\"name\":\"" + json_escape(e.path.filename().string()) +
++                    "\",\"bytes\":" + std::to_string(file_bytes(e.path)) +
++                    ",\"mtime\":" + std::to_string(file_mtime_epoch(e.path)) +
++                    ",\"mode\":\"" + json_escape(smode) + "\",\"text\":\"" + json_escape(stext) + "\"}";
++        }
++        json += "]";
++        res.set_header("Cache-Control", "no-store");
++        res.set_content(json, "application/json");
++    });
++    svr.Get(R"(/v1/outputs/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
++        const std::string name = req.matches[1];
++        // names are generated by the server itself; still refuse anything that could escape the folder
++        if (name.find("..") != std::string::npos || name.find('/') != std::string::npos) {
++            res.status = 400;
++            res.set_content("{\"error\":\"bad name\"}", "application/json");
++            return;
++        }
++        std::ifstream f(opts.outputs_dir + "/" + name, std::ios::binary);
++        if (!f) {
++            res.status = 404;
++            res.set_content("{\"error\":\"not found\"}", "application/json");
++            return;
++        }
++        const std::vector<char> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++        res.set_header("Cache-Control", "no-store");
++        res.set_content(data.data(), data.size(), "audio/wav");
++    });
++    svr.Delete(R"(/v1/outputs/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
++        const std::string name = req.matches[1];
++        if (name.find("..") != std::string::npos || name.find('/') != std::string::npos) {
++            res.status = 400;
++            res.set_content("{\"error\":\"bad name\"}", "application/json");
++            return;
++        }
++        std::error_code ec;
++        const bool ok = std::filesystem::remove(opts.outputs_dir + "/" + name, ec);
++        std::filesystem::remove(opts.outputs_dir + "/" + name + ".json", ec); // its sidecar
++        res.set_content(std::string("{\"deleted\":") + (ok ? "true" : "false") + "}", "application/json");
++    });
++
+     if (opts.webui) {
+         svr.Get("/", [](const httplib::Request &, httplib::Response & res) {
+             res.set_content(breeze_webui::index_html, "text/html");
+@@ -573,7 +859,7 @@ int run_server(const ServerOptions & opts) {
+             const std::string origin = cors_origin(opts.cors, req);
+             if (origin.empty()) return;
+             res.set_header("Access-Control-Allow-Origin", origin);
+-            res.set_header("Access-Control-Expose-Headers", "X-Sample-Rate, X-Sample-Format");
++            res.set_header("Access-Control-Expose-Headers", "X-Sample-Rate, X-Sample-Format, X-Output-File");
+             if (origin != "*") res.set_header("Vary", "Origin");
+         });
+         // an origin off the list still gets a 204, just without the header, so the browser refuses it
+diff --git a/apps/server/server.h b/apps/server/server.h
+index c21b9eb..d980e38 100644
+--- a/apps/server/server.h
++++ b/apps/server/server.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <string>
++#include <cstdint>
+ 
+ namespace breeze {
+ 
+@@ -13,6 +14,9 @@ struct ServerOptions {
+     bool webui = false;
+     bool verbose = false;
+     std::string voices_dir = "voices";
++    std::string outputs_dir = "outputs"; // generated audio is kept as wav here
++    int keep_outputs = 200; // most wav files kept, oldest deleted first
++    int64_t max_output_bytes = 2147483648LL; // cap on kept wav bytes, 0 = unlimited
+     int ws_port = 0; // 0 puts it on port + 1, negative turns it off
+     int chunk_first = 1;
+     int chunk_max = 25;

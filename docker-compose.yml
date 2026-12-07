@@ -1,0 +1,18 @@
+services:
+  breeze:
+    build:
+      context: .
+      args:
+        BREEZE_BACKEND: vulkan
+    image: breeze-voice:local
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${BREEZE_PORT:-3740}:3740"
+    volumes:
+      - ./data:/data
+      - "${MODEL_FILE:-./models/breeze-tts-2-q8_0.gguf}:/models/model.gguf:ro"
+    # 容器以 root 跑，设备权限够用；要换非 root 再按宿主机 gid 加 group_add
+    devices:
+      - /dev/dri:/dev/dri

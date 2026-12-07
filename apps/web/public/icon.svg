@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="声音工坊">
+  <rect width="512" height="512" rx="116" fill="#1d1f24"/>
+  <g fill="none" stroke="#f08a3c" stroke-width="26" stroke-linecap="round">
+    <path d="M150 216v80"/>
+    <path d="M206 176v160"/>
+    <path d="M262 136v240"/>
+    <path d="M318 186v140"/>
+    <path d="M374 226v60"/>
+  </g>
+</svg>

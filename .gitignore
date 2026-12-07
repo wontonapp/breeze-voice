@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+data/
+models/
+.env
+*.log
+build/
+build-*
+apps/web/test-results/
+apps/web/playwright-report/
+apps/web/.e2e-data/

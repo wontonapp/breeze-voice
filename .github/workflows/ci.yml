@@ -1,0 +1,82 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: quality
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+      - run: npm run build
+      - run: npm run test:e2e
+
+  engine-image:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        backend: [vulkan, cpu]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: BREEZE_BACKEND=${{ matrix.backend }}
+          push: false
+          load: true
+          tags: breeze-voice:ci-${{ matrix.backend }}
+          cache-from: type=gha,scope=${{ matrix.backend }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.backend }}
+      - name: container transcode smoke
+        run: |
+          docker run --rm --entrypoint sh breeze-voice:ci-${{ matrix.backend }} -ec '
+            set -e
+            head -c 48000 /dev/zero > /tmp/pcm
+            ffmpeg -hide_banner -loglevel error -f s16le -ar 24000 -ac 1 -i /tmp/pcm -c:a pcm_s16le /tmp/a.wav
+            ffmpeg -hide_banner -loglevel error -f s16le -ar 24000 -ac 1 -i /tmp/pcm -c:a libmp3lame /tmp/a.mp3
+            ffmpeg -hide_banner -loglevel error -f s16le -ar 24000 -ac 1 -i /tmp/pcm -c:a libopus -f ogg /tmp/a.opus
+            ffmpeg -hide_banner -loglevel error -f s16le -ar 24000 -ac 1 -i /tmp/pcm -c:a aac -f adts /tmp/a.aac
+            ffmpeg -hide_banner -loglevel error -f s16le -ar 24000 -ac 1 -i /tmp/pcm -c:a flac /tmp/a.flac
+            ffmpeg -hide_banner -loglevel error -f s16le -ar 24000 -ac 1 -i /tmp/pcm -af atempo=1.25 -f null -
+          '
+
+  leak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: bash scripts/leak-check.sh
+      - run: bash scripts/gitleaks.sh

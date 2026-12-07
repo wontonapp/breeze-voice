@@ -1,0 +1,9 @@
+# docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d
+services:
+  breeze:
+    build:
+      args:
+        BREEZE_BACKEND: cpu
+    environment:
+      ENGINE_CPU: "1"
+    devices: !reset []
