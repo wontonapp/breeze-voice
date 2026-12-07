@@ -85,7 +85,7 @@ export async function convertHandler(ctx: GatewayContext, req: FastifyRequest, r
         const sampleRate = Number(res.headers.get('x-sample-rate')) || 24_000
         if (format === 'pcm' && speed === 1) {
           if (!res.body) throw new UpstreamError(502, '引擎没有返回音频')
-          return { body: Readable.fromWeb(res.body as unknown as ReadableStream<Uint8Array>), format, sampleRate, outputId, contentType: FORMAT_MIME.pcm }
+          return { body: Readable.fromWeb(res.body as unknown as ReadableStream<Uint8Array>) as unknown as Readable, format, sampleRate, outputId, contentType: FORMAT_MIME.pcm }
         }
         const pcm = Buffer.from(await res.arrayBuffer())
         if (format === 'wav' && speed === 1) {
@@ -98,6 +98,21 @@ export async function convertHandler(ctx: GatewayContext, req: FastifyRequest, r
       { signal: controller.signal, waitMs: config.queueWaitMs },
     )
 
+    if (prepared.body instanceof Readable) {
+      const body = prepared.body
+      onAbort = () => {
+        try {
+          body.destroy()
+        } catch {
+          /* already closed */
+        }
+      }
+      if (controller.signal.aborted) onAbort()
+      else controller.signal.addEventListener('abort', onAbort, { once: true })
+      body.once('end', release)
+      body.once('close', release)
+    }
+
     reply.header('Content-Type', prepared.contentType)
     reply.header('X-Sample-Rate', String(prepared.sampleRate))
     reply.header('Cache-Control', 'no-store')
@@ -108,12 +123,11 @@ export async function convertHandler(ctx: GatewayContext, req: FastifyRequest, r
         .catch((error: Error) => log(`写输出元数据失败：${error.message}`))
     }
     if (prepared.body instanceof Buffer) reply.header('Content-Length', String(prepared.body.length))
-    if (prepared.body instanceof Readable) {
-      const body = prepared.body
-      onAbort = () => body.destroy(new DOMException('让出显卡', 'AbortError'))
-      controller.signal.addEventListener('abort', onAbort, { once: true })
-      body.once('end', release)
-      body.once('close', release)
+    if (controller?.signal.aborted) {
+      release()
+      reply.type('application/json; charset=utf-8')
+      await sendError(reply, 503, '正在让出显卡，稍后重试')
+      return
     }
     await reply.send(prepared.body)
     if (!(prepared.body instanceof Readable)) release()

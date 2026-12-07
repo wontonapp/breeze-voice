@@ -266,7 +266,13 @@ export class Engine {
   }
 
   abortAll(): void {
-    for (const controller of this.#aborts) controller.abort()
+    for (const controller of this.#aborts) {
+      try {
+        controller.abort()
+      } catch {
+        // a listener may throw while closing its stream; the rest still abort
+      }
+    }
     this.#aborts.clear()
     for (const socket of this.#wsSockets) {
       try {
@@ -330,7 +336,7 @@ export class Engine {
           }
           if (!health.busy && (await this.unload(2_000))) {
             const confirmed = await this.probeHealth()
-            if (!confirmed || !confirmed.loaded) {
+            if ((confirmed && !confirmed.loaded) || (!confirmed && !this.#child)) {
               return { released: true, waitedMs: Date.now() - started, forced: false }
             }
           }

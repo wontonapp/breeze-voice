@@ -55,6 +55,21 @@ export async function speechHandler(ctx: GatewayContext, req: FastifyRequest, re
       waitMs: config.queueWaitMs,
     })
 
+    if (prepared.body instanceof Readable) {
+      const body = prepared.body
+      onAbort = () => {
+        try {
+          body.destroy()
+        } catch {
+          /* already closed */
+        }
+      }
+      if (controller.signal.aborted) onAbort()
+      else controller.signal.addEventListener('abort', onAbort, { once: true })
+      body.once('end', release)
+      body.once('close', release)
+    }
+
     if (prepared.sampleRate) reply.header('X-Sample-Rate', String(prepared.sampleRate))
     if (prepared.outputId) reply.header('X-Output-Id', prepared.outputId)
     reply.header('Cache-Control', 'no-store')
@@ -78,13 +93,14 @@ export async function speechHandler(ctx: GatewayContext, req: FastifyRequest, re
       void store.pruneWavs(config.outputKeep).catch(() => {})
     }
 
-    if (prepared.body instanceof Readable) {
-      const body = prepared.body
-      onAbort = () => body.destroy(new DOMException('让出显卡', 'AbortError'))
-      controller.signal.addEventListener('abort', onAbort, { once: true })
-      body.once('end', release)
-      body.once('close', release)
+    if (controller.signal.aborted) {
+      if (prepared.body instanceof Readable) await prepared.body.toArray().catch(() => [])
+      release()
+      reply.type('application/json; charset=utf-8')
+      await sendError(reply, 503, '正在让出显卡，稍后重试')
+      return
     }
+
     await reply.send(prepared.body)
     if (!(prepared.body instanceof Readable)) release()
     if (input.preview && prepared.outputId) {
@@ -199,7 +215,7 @@ async function finishSse(res: Response, input: SpeechInput): Promise<Prepared> {
 }
 
 function nodeStream(res: Response): Readable {
-  return Readable.fromWeb(res.body as unknown as ReadableStream<Uint8Array>)
+  return Readable.fromWeb(res.body as unknown as ReadableStream<Uint8Array>) as unknown as Readable
 }
 
 /** Concatenates the base64 audio in an OpenAI speech sse stream. */

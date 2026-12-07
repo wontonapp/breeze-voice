@@ -19,7 +19,6 @@ afterAll(async () => {
 describe('gpu yield', () => {
   it('releases the model while a clip is running', async () => {
     const running = speak(stack, { input: '一段比较慢的话，等它说到一半。'.repeat(3), response_format: 'wav' })
-    running.then(async (r) => console.log('SPEAK', r.status, await r.clone().text())).catch(() => {})
     await until(async () => ((await (await fetch(`${stack.base}/health`)).json()) as { busy: boolean }).busy)
 
     const started = Date.now()
@@ -59,7 +58,7 @@ describe('gpu yield', () => {
       const res = await running
       const started = Date.now()
       const yielded = await fetch(`${slow.base}/internal/gpu/yield`, { method: 'POST', headers: { 'x-internal-token': INTERNAL } })
-      expect(((await yielded.json()) as { released: boolean }).released).toBe(true)
+      expect(((await yielded.json()) as { released: boolean; forced: boolean })).toMatchObject({ released: true, forced: false })
       expect(Date.now() - started).toBeLessThan(3_000)
       const bodyAt = Date.now()
       await res.arrayBuffer().catch(() => Buffer.alloc(0))
@@ -70,12 +69,21 @@ describe('gpu yield', () => {
     }
   })
 
-  it('returns 503 when yielded before the first chunk', async () => {
+  it('returns 503 when yielded inside the metadata window', async () => {
     process.env.FAKE_SPEECH_DELAY_MS = '4000'
     const slow = await startStack()
     try {
+      const original = slow.ctx.store.writeMeta.bind(slow.ctx.store)
+      let inWindow = (): void => {}
+      const window = new Promise<void>((resolve) => { inWindow = resolve })
+      slow.ctx.store.writeMeta = async (...args) => {
+        inWindow()
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        return original(...args)
+      }
       const running = speak(slow, { input: '还没出声', response_format: 'wav' })
       await until(async () => ((await (await fetch(`${slow.base}/health`)).json()) as { busy: boolean }).busy)
+      await window
       const started = Date.now()
       await fetch(`${slow.base}/internal/gpu/yield`, { method: 'POST', headers: { 'x-internal-token': INTERNAL } })
       const res = await running
@@ -98,6 +106,7 @@ describe('gpu yield', () => {
       const body = (await res.json()) as { released: boolean; forced: boolean }
       expect(body).toMatchObject({ released: true, forced: true })
       expect(stuck.ctx.engine.pid).toBeNull()
+      expect(() => process.kill(pid!, 0)).toThrow()
     } finally {
       await stuck.close()
     }
